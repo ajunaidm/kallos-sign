@@ -23,7 +23,7 @@ This is the small web service behind it. It runs on **your own free Cloudflare a
 | File | What it is |
 |---|---|
 | `worker.js` | The whole service, including the signing page |
-| `wrangler.jsonc` | Cloudflare settings (name, storage) |
+| `wrangler.json` | Cloudflare settings (name, storage) |
 | `.dev.vars.example` | Tells the deploy page to ask for your `SIGN_KEY` |
 | `test.mjs` | Automatic checks: `node --test test.mjs` (Node 20 or later) |
 | `SETUP.md` | Setup steps in plain words |

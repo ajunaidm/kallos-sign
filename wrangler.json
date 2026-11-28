@@ -1,0 +1,14 @@
+{
+	"name": "kallos-sign",
+	"main": "worker.js",
+	"compatibility_date": "2025-10-08",
+	"kv_namespaces": [
+		{
+			"binding": "SIGNING",
+			"id": "4b1d0c3e9a8f47c2b6e5d7a1f0c9e8b2"
+		}
+	],
+	"observability": {
+		"enabled": false
+	}
+}
