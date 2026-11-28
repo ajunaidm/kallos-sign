@@ -14,7 +14,7 @@
   "cloudflare": {
     "label": "Kallos One — Sign on Their Phone",
     "products": ["Workers", "KV"],
-    "categories": ["utilities"],
+    "categories": ["storage"],
     "bindings": {
       "SIGN_KEY": {
         "description": "Paste your **Connection Key** from Kallos One › Settings › Security & Signing › Sign on Their Phone › **Copy Connection Key**."
