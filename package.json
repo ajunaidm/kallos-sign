@@ -1,0 +1,27 @@
+{
+  "name": "kallos-sign",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Kallos One — let clients sign agreements on their own phone. Runs on your own free Cloudflare account.",
+  "type": "module",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "test": "node --test test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.20.0"
+  },
+  "cloudflare": {
+    "label": "Kallos One — Sign on Their Phone",
+    "products": ["Workers", "KV"],
+    "categories": ["utilities"],
+    "bindings": {
+      "SIGN_KEY": {
+        "description": "Paste your **Connection Key** from Kallos One › Settings › Security & Signing › Sign on Their Phone › **Copy Connection Key**."
+      },
+      "SIGNING": {
+        "description": "Storage for signing requests. Leave the suggested name as it is."
+      }
+    }
+  }
+}
