@@ -4,7 +4,9 @@
   "compatibility_date": "2025-09-01",
   "workers_dev": true,
   "kv_namespaces": [
-    { "binding": "SIGNING" }
-  ],
-  "keep_vars": true
+    {
+      "binding": "SIGNING",
+      "id": "00000000000000000000000000000000"
+    }
+  ]
 }
