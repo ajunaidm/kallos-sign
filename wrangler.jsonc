@@ -1,16 +1,10 @@
-// Kallos One — "Sign on Their Phone" Worker.
-// Any Worker name works (e.g. "kallos-sign", "kallos-sign-tasveer"); nothing in worker.js depends on it.
 {
-  "$schema": "node_modules/wrangler/config-schema.json",
   "name": "kallos-sign",
   "main": "worker.js",
-  "compatibility_date": "2026-11-01",
+  "compatibility_date": "2025-09-01",
   "workers_dev": true,
-  "observability": { "enabled": false },
-  // Storage for signing requests. No id: Cloudflare creates it on first deploy.
   "kv_namespaces": [
     { "binding": "SIGNING" }
   ],
-  // Keep ALLOWED_HOSTS (and anything else set in the dashboard) when the code is redeployed.
   "keep_vars": true
 }
