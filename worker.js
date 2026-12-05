@@ -14,7 +14,7 @@
 // domain added later: every URL is relative / taken from the request's own host.
 //
 // Routes
-//   GET    /api/health                 anyone → {ok:true, v:1, ready} (no auth)
+//   GET    /api/health                 anyone → {ok:true, v:1, ready, confirms, langHint} (no auth)
 //   GET    /s/<rid>                    the signing page (same HTML for every rid)
 //   POST   /api/requests               app → create            (HMAC)
 //   GET    /api/requests/<rid>         app → status / collect  (HMAC)
@@ -129,6 +129,15 @@ async function kallosSealBox(appPublicKeyB64u, rid, payloadObj) {
   return { epk: b64uEncode(epk), box: b64uEncode(box) };
 }
 
+// Build 79 (audit SIG-11): the link's #fragment is the 43-character document key, optionally
+// followed by ".ur" when the agreement is in Urdu (Urdu, or Urdu and English). The hint only
+// decides whether the code screen shows an Urdu line; the document itself says its language.
+// "." isn't in base64url, so the two parts can't be confused.
+function kallosParseFragment(hash) {
+  const m = /^#?([A-Za-z0-9_-]{43})(?:\.(ur))?$/.exec(String(hash || ""));
+  return m ? { key: m[1], urdu: m[2] === "ur" } : null;
+}
+
 // Name check: ignore case, extra spaces and Unicode composition differences.
 function kallosNormName(s) {
   return String(s || "").normalize("NFC").replace(/[\s\u200B-\u200F\u202A-\u202E\u2066-\u2069]+/g, " ").trim().toLocaleLowerCase();
@@ -193,11 +202,11 @@ function kallosRenderMarkup(doc, container, text, dirMode) {
 }
 
 const PAGE_HELPERS = [b64uEncode, b64uDecode, toHex, sha256Hex, kallosTextHash,
-  kallosDecryptDoc, kallosSealBox, kallosNormName, kallosInkOK, kallosRenderMarkup];
+  kallosDecryptDoc, kallosSealBox, kallosNormName, kallosInkOK, kallosRenderMarkup, kallosParseFragment];
 
 // Exported for test.mjs only (the page uses the same functions via toString).
 export const _test = { b64uEncode, b64uDecode, toHex, sha256Hex, kallosTextHash, kallosDecryptDoc,
-  kallosSealBox, kallosNormName, kallosInkOK, kallosRenderMarkup, pageScript: () => buildPageScript(),
+  kallosSealBox, kallosNormName, kallosInkOK, kallosRenderMarkup, kallosParseFragment, pageScript: () => buildPageScript(),
   resetRateLimits: () => memoryCounters.clear(), rateLimitKeys: () => [...memoryCounters.keys()], RATE_LIMIT_PER_MIN };
 
 // ---------------------------------------------------------------------------
@@ -538,7 +547,7 @@ const STRINGS = {
     signing: "Signing…",
     stillNeeded: "Still needed:",
     needRead: "read to the end",
-    needConsent: "tick the consent box",
+    needConsent: "turn on the consent switch",
     needName: "type your full name",
     needSig: "draw your signature",
     thanks: "Thank you",
@@ -587,7 +596,7 @@ const STRINGS = {
     signing: "‏دستخط ہو رہے ہیں…",
     stillNeeded: "‏ابھی باقی ہے:",
     needRead: "‏آخر تک پڑھیں",
-    needConsent: "‏رضامندی کا خانہ منتخب کریں",
+    needConsent: "‏رضامندی کا سوئچ آن کریں",
     needName: "‏اپنا پورا نام لکھیں",
     needSig: "‏اپنے دستخط بنائیں",
     thanks: "‏شکریہ",
@@ -614,7 +623,8 @@ function pageMain(STR) {
 
   const m = /^\/s\/([A-Za-z0-9_-]{22})\/?$/.exec(location.pathname);
   const rid = m ? m[1] : "";
-  const keyB64 = (location.hash || "").replace(/^#/, "");
+  const fragment = kallosParseFragment(location.hash || "");
+  const keyB64 = fragment ? fragment.key : "";
   let token = "", docObj = null, studioName = "";
 
   function show(id) {
@@ -627,7 +637,9 @@ function pageMain(STR) {
   }
   function setErr(id, msg) { const e = $(id); e.textContent = msg || ""; e.hidden = !msg; }
 
-  if (!rid || !/^[A-Za-z0-9_-]{43}$/.test(keyB64)) { fatal("badLink"); return; }
+  if (!rid || !fragment) { fatal("badLink"); return; }
+  // Build 79 (audit SIG-11): the Urdu line on the code screen only for an Urdu agreement.
+  $("code-ur").hidden = !fragment.urdu;
 
   // ---------- Code screen ----------
   const codeInput = $("code"), codeBtn = $("code-btn");
@@ -765,7 +777,11 @@ function pageMain(STR) {
   }
 
   // Consent + name
-  $("consent").addEventListener("change", () => { consentAt = $("consent").checked ? new Date().toISOString() : ""; updateSign(); });
+  $("consent").addEventListener("change", () => {
+    const on = $("consent").checked;
+    $("consent").setAttribute("aria-checked", on ? "true" : "false");
+    consentAt = on ? new Date().toISOString() : ""; updateSign();
+  });
   const nameOK = () => !!docObj && kallosNormName($("typed-name").value) !== "" && kallosNormName($("typed-name").value) === kallosNormName((docObj.signer || {}).name);
   $("typed-name").addEventListener("input", () => { setErr("name-err", ""); updateSign(); });
   $("typed-name").addEventListener("blur", () => {
@@ -980,6 +996,15 @@ header.studio .name{font-family:var(--serif);font-size:20px;font-weight:600}
 #consent-text p{margin:.4em 0}
 label.check{display:flex;gap:12px;align-items:flex-start;padding:14px;border:1.5px solid var(--line);border-radius:12px;background:#fff;cursor:pointer;font-weight:600}
 label.check input{width:24px;height:24px;flex:none;margin:2px 0 0;accent-color:var(--gold)}
+/* Build 79 (audit SIG-12): the consent is a switch, never a checkbox (owner rule). */
+label.switchrow{align-items:center;justify-content:space-between}
+input[role=switch]{appearance:none;-webkit-appearance:none;position:relative;width:52px;height:32px;flex:none;margin:0;border-radius:16px;background:#8C8276;cursor:pointer;transition:background .15s}
+input[role=switch]::after{content:"";position:absolute;top:3px;inset-inline-start:3px;width:26px;height:26px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.3);transition:transform .15s}
+input[role=switch]:checked{background:var(--ok)}
+input[role=switch]:checked::after{transform:translateX(20px)}
+[dir=rtl] input[role=switch]:checked::after{transform:translateX(-20px)}
+input[role=switch]:focus-visible{outline:3px solid rgba(168,121,46,.45);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){input[role=switch],input[role=switch]::after{transition:none}}
 .field{margin-top:18px}
 .field label{display:block;font-weight:600;margin-bottom:6px}
 input[type=text]{width:100%;font:20px/1.3 var(--sans);padding:14px;border:1.5px solid var(--line);border-radius:12px;background:#fff;color:var(--ink)}
@@ -1018,7 +1043,7 @@ function pageHTML(nonce) {
   <section id="s-code" class="screen code-screen" hidden>
     <div class="card">
       <h1 data-t="codeTitle">Enter your code</h1>
-      <p class="muted" lang="ur" dir="rtl" id="code-ur" style="margin:-.2em 0 .6em">‏اپنا کوڈ درج کریں</p>
+      <p class="muted" lang="ur" dir="rtl" id="code-ur" style="margin:-.2em 0 .6em" hidden>‏اپنا کوڈ درج کریں</p>
       <p class="muted" data-t="codeHelp"></p>
       <form id="code-form" autocomplete="off" novalidate>
         <label for="code" class="muted" data-t="codeLabel" style="display:block;margin-top:14px;font-size:15px"></label>
@@ -1066,7 +1091,7 @@ function pageHTML(nonce) {
     <section id="sign-sec" class="card">
       <h2 data-t="signTitle" style="margin-top:0"></h2>
       <div id="consent-text"></div>
-      <label class="check"><input id="consent" type="checkbox"><span data-t="consentLabel"></span></label>
+      <label class="check switchrow"><span data-t="consentLabel"></span><input id="consent" type="checkbox" role="switch" aria-checked="false"></label>
       <div class="field">
         <label for="typed-name" data-t="nameLabel"></label>
         <input id="typed-name" type="text" autocomplete="name" autocapitalize="words" spellcheck="false" dir="auto">
@@ -1214,6 +1239,8 @@ async function handleConfirmAnswer(request, env, cid) {
 }
 
 // Runs in the browser. The details come from the #fragment; everything goes through textContent.
+// Build 79 (audit SIG-21): Urdu words when the details say so ("l": "ur", sent only by a studio
+// working in Pakistan), and every name or place the studio typed is marked dir="auto".
 function confirmMain() {
   "use strict";
   const $ = (id) => document.getElementById(id);
@@ -1229,23 +1256,67 @@ function confirmMain() {
   } catch { d = null; }
   const str = (v, max) => (typeof v === "string" ? v.slice(0, max) : "");
   if (!cid || !d || typeof d !== "object") { $("bad").hidden = false; return; }
+  const urdu = d.l === "ur";
+  const W = urdu ? {
+    title: "اپنی شوٹ کی تصدیق کریں",
+    hi: (who) => (who ? `السلام علیکم ${who}،` : "السلام علیکم،"),
+    intro: "ہماری شوٹ کی تفصیلات یہ ہیں:",
+    yes: "جی ہاں، میں آؤں گا/گی",
+    other: "کیا وقت بدل سکتے ہیں؟",
+    cant: "میں نہیں آ سکتا/سکتی",
+    note: "کوئی بات لکھیں (اختیاری)",
+    close: "اب آپ یہ صفحہ بند کر سکتے ہیں۔",
+    change: "اپنا جواب بدلیں",
+    photographer: "آپ کے فوٹوگرافر",
+    done: {
+      confirmed: (x) => ["پھر ملاقات ہوگی!", `تصدیق کا شکریہ۔ ${x} کو بتا دیا گیا ہے۔`],
+      cantMake: (x) => ["بتانے کا شکریہ", `${x} کو بتا دیا گیا ہے کہ آپ نہیں آ سکتے۔`],
+      newTime: (x) => ["شکریہ، ہم کوئی اور وقت طے کر لیں گے", `${x} کو بتا دیا گیا ہے اور وہ آپ سے رابطہ کریں گے۔`],
+    },
+    expired: "اس لنک کی مدت ختم ہو چکی ہے۔ براہ کرم اپنے فوٹوگرافر کو پیغام بھیجیں۔",
+    capped: "یہ جواب اب مزید نہیں بدلا جا سکتا۔ براہ کرم اپنے فوٹوگرافر کو پیغام بھیجیں۔",
+    wait: "براہ کرم ایک لمحہ انتظار کریں اور دوبارہ کوشش کریں۔",
+    failed: "کچھ غلط ہو گیا۔ براہ کرم دوبارہ کوشش کریں۔",
+    network: "سرور سے رابطہ نہیں ہو سکا۔ اپنا انٹرنیٹ چیک کریں اور دوبارہ کوشش کریں۔",
+  } : {
+    title: "Confirm your shoot",
+    hi: (who) => (who ? `Hi ${who},` : "Hi,"),
+    intro: "Here are the details for our shoot:",
+    yes: "Yes, I'll be there",
+    other: "Can we change the time?",
+    cant: "I can't make it",
+    note: "Add a note (optional)",
+    close: "You can close this page now.",
+    change: "Change my answer",
+    photographer: "Your photographer",
+    done: {
+      confirmed: (x) => ["See you then!", `Thanks for confirming. ${x} has been told.`],
+      cantMake: (x) => ["Thanks for letting us know", `${x} has been told you can't make it.`],
+      newTime: (x) => ["Thanks, we'll find another time", `${x} has been told and will be in touch.`],
+    },
+    expired: "This link has expired. Please message your photographer instead.",
+    capped: "This answer can't be changed again. Please message your photographer instead.",
+    wait: "Please wait a moment and try again.",
+    failed: "Something went wrong. Please try again.",
+    network: "We couldn't reach the server. Check your connection and try again.",
+  };
+  if (urdu) { document.documentElement.lang = "ur"; document.documentElement.dir = "rtl"; }
+  for (const id of ["intro", "yes", "other", "cant", "close", "change"]) $(id).textContent = W[id];
+  $("note").placeholder = W.note;
+  $("note").setAttribute("aria-label", W.note);
   const studio = str(d.s, 120), who = str(d.w, 80), when = str(d.t, 160), place = str(d.p, 200), what = str(d.k, 120), by = str(d.b, 120);
   $("studio").textContent = studio;
-  $("hello").textContent = who ? `Hi ${who},` : "Hi,";
+  $("hello").textContent = W.hi(who);
   $("when").textContent = when;
   if (place) { $("place").textContent = place; $("place-row").hidden = false; }
   if (what) { $("what").textContent = what; $("what-row").hidden = false; }
   $("sign").textContent = by || studio;
   $("main").hidden = false;
-  document.title = studio ? `${studio} · Confirm your shoot` : "Confirm your shoot";
+  document.title = studio ? `${studio} · ${W.title}` : W.title;
 
   const busy = (on) => { for (const b of document.querySelectorAll("button.answer")) b.disabled = on; };
   const show = (answer) => {
-    const msg = {
-      confirmed: ["See you then!", `Thanks for confirming. ${by || studio || "Your photographer"} has been told.`],
-      cantMake: ["Thanks for letting us know", `${by || studio || "Your photographer"} has been told you can't make it.`],
-      newTime: ["Thanks, we'll find another time", `${by || studio || "Your photographer"} has been told and will be in touch.`],
-    }[answer];
+    const msg = W.done[answer](by || studio || W.photographer);
     $("done-title").textContent = msg[0];
     $("done-body").textContent = msg[1];
     $("ask").hidden = true;
@@ -1261,13 +1332,13 @@ function confirmMain() {
       });
       if (r.ok) { show(answer); return; }
       const e = await r.json().catch(() => ({}));
-      $("err").textContent = r.status === 410 ? "This link has expired. Please message your photographer instead."
-        : r.status === 409 ? "This answer can't be changed again. Please message your photographer instead."
-        : r.status === 429 ? "Please wait a moment and try again."
-        : (e && e.message) || "Something went wrong. Please try again.";
+      $("err").textContent = r.status === 410 ? W.expired
+        : r.status === 409 ? W.capped
+        : r.status === 429 ? W.wait
+        : (!urdu && e && e.message) || W.failed;
       $("err").hidden = false;
     } catch {
-      $("err").textContent = "We couldn't reach the server. Check your connection and try again.";
+      $("err").textContent = W.network;
       $("err").hidden = false;
     } finally { busy(false); }
   }
@@ -1321,26 +1392,26 @@ function confirmHTML(nonce) {
 <div class="wrap"><div class="card">
   <div id="bad" class="center" hidden><h1>Link incomplete</h1><p class="muted">Please open the full link you were sent, or reply to your photographer's message instead.</p></div>
   <div id="main" hidden>
-    <div class="studio" id="studio"></div>
+    <div class="studio" id="studio" dir="auto"></div>
     <hr class="mark">
     <div id="ask">
-      <h1 id="hello"></h1>
-      <p class="muted" style="margin:0 0 10px">Here are the details for our shoot:</p>
-      <div class="row"><div class="ico">&#9719;</div><div class="big" id="when"></div></div>
-      <div class="row" id="place-row" hidden><div class="ico">&#9906;</div><div id="place"></div></div>
-      <div class="row" id="what-row" hidden><div class="ico">&#9673;</div><div id="what"></div></div>
+      <h1 id="hello" dir="auto"></h1>
+      <p class="muted" id="intro" style="margin:0 0 10px">Here are the details for our shoot:</p>
+      <div class="row"><div class="ico" aria-hidden="true">&#9719;</div><div class="big" id="when" dir="auto"></div></div>
+      <div class="row" id="place-row" hidden><div class="ico" aria-hidden="true">&#9906;</div><div id="place" dir="auto"></div></div>
+      <div class="row" id="what-row" hidden><div class="ico" aria-hidden="true">&#9673;</div><div id="what" dir="auto"></div></div>
       <button class="btn yes answer" id="yes" type="button">Yes, I'll be there</button>
       <button class="btn alt answer" id="other" type="button">Can we change the time?</button>
       <button class="btn alt answer" id="cant" type="button">I can't make it</button>
-      <textarea id="note" maxlength="300" placeholder="Add a note (optional)" aria-label="Add a note (optional)"></textarea>
-      <div class="err" id="err" hidden></div>
-      <div class="sign" id="sign"></div>
+      <textarea id="note" maxlength="300" placeholder="Add a note (optional)" aria-label="Add a note (optional)" dir="auto"></textarea>
+      <div class="err" id="err" role="alert" hidden></div>
+      <div class="sign" id="sign" dir="auto"></div>
     </div>
     <div id="done" class="center" hidden>
-      <div class="seal">&#10003;</div>
+      <div class="seal" aria-hidden="true">&#10003;</div>
       <h1 id="done-title"></h1>
-      <p class="muted" id="done-body"></p>
-      <p class="muted" style="font-size:15px">You can close this page now.</p>
+      <p class="muted" id="done-body" dir="auto"></p>
+      <p class="muted" id="close" style="font-size:15px">You can close this page now.</p>
       <button class="link" id="change" type="button">Change my answer</button>
     </div>
   </div>
@@ -1384,7 +1455,8 @@ async function route(request, env) {
     // No auth. "ready" tells the app both the storage and the Connection Key are in place.
     const ready = !!env.SIGNING && typeof env.SIGN_KEY === "string" && env.SIGN_KEY.trim().length >= 16;
     // Build 78: "confirms" tells the app this copy has Tap to confirm links.
-    return json(200, { ok: true, v: 1, ready, confirms: true });
+    // Build 79: "langHint" tells the app this copy accepts "#<key>.ur" links (audit SIG-11).
+    return json(200, { ok: true, v: 1, ready, confirms: true, langHint: true });
   }
 
   if (!env.SIGNING) return err(500, "not_set_up", "This signing address isn't set up yet (the SIGNING storage isn't connected).");

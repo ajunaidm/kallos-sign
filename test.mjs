@@ -132,7 +132,7 @@ const wrongCode = (code) => String((Number(code) + 1) % 1e6).padStart(6, "0");
 test("health needs no auth and says ready", async () => {
   const r = await call(makeEnv(), "GET", "/api/health");
   assert.equal(r.status, 200);
-  assert.deepEqual(r.data, { ok: true, v: 1, ready: true, confirms: true });
+  assert.deepEqual(r.data, { ok: true, v: 1, ready: true, confirms: true, langHint: true });
   const r2 = await call({ SIGNING: new MemoryKV() }, "GET", "/api/health");
   assert.equal(r2.data.ready, false);
 });
@@ -658,4 +658,45 @@ test("confirm link: expiry limits, answer cap, expired link", async () => {
   try {
     assert.equal((await call(env, "POST", `/api/confirms/${cid}/answer`, { body: { answer: "confirmed" } })).status, 410);
   } finally { clockOffsetMs = 0; }
+});
+
+// ===================================================================== build 79
+
+test("link fragment: the key, optionally with the .ur language hint (audit SIG-11)", () => {
+  const key = b64u(crypto.getRandomValues(new Uint8Array(32)));
+  assert.equal(key.length, 43);
+  assert.deepEqual(page.kallosParseFragment("#" + key), { key, urdu: false });
+  assert.deepEqual(page.kallosParseFragment(key), { key, urdu: false });
+  assert.deepEqual(page.kallosParseFragment("#" + key + ".ur"), { key, urdu: true });
+  for (const bad of ["", "#", "#" + key.slice(1), "#" + key + ".", "#" + key + ".en", "#" + key + ".urx", "#" + key + "x", "#" + key + ".ur.ur"]) {
+    assert.equal(page.kallosParseFragment(bad), null, bad);
+  }
+  // the hinted key still decrypts like the plain one: the hint is only a language flag
+  assert.equal(page.kallosParseFragment("#" + key + ".ur").key, page.kallosParseFragment("#" + key).key);
+});
+
+test("signing page: Urdu code line hidden unless the link says Urdu; consent is a switch (audit SIG-11, SIG-12)", async () => {
+  const r = await call(makeEnv(), "GET", `/s/${randRid()}`);
+  assert.match(r.data, /<p [^>]*id="code-ur"[^>]*\shidden>/, "the Urdu code line starts hidden");
+  const script = page.pageScript();
+  assert.ok(script.includes("kallosParseFragment"), "the page parses the fragment with the shared helper");
+  assert.ok(/\$\("code-ur"\)\.hidden = !fragment\.urdu/.test(script));
+  assert.match(r.data, /<input id="consent" type="checkbox" role="switch" aria-checked="false">/);
+  assert.ok(!/tick the consent box/.test(r.data), "no checkbox wording");
+  assert.ok(r.data.includes("turn on the consent switch"));
+  assert.ok(script.includes('setAttribute("aria-checked"'), "aria-checked follows the switch");
+});
+
+test("confirm page: glyphs hidden from VoiceOver, typed text dir=auto, Urdu words available (audit SIG-21)", async () => {
+  const env = makeEnv();
+  const pg = await call(env, "GET", `/c/${randRid()}`);
+  assert.equal(pg.status, 200);
+  for (const m of pg.data.matchAll(/<div class="(ico|seal)"[^>]*>/g)) assert.match(m[0], /aria-hidden="true"/, m[0]);
+  for (const id of ["studio", "hello", "when", "place", "what", "sign", "note"]) {
+    assert.match(pg.data, new RegExp(`id="${id}"[^>]*dir="auto"`), id);
+  }
+  const script = /<script nonce="[^"]+">([\s\S]*)<\/script>/.exec(pg.data)[1];
+  assert.doesNotThrow(() => new Function(script));
+  assert.ok(script.includes('d.l === "ur"'), "Urdu only when the details ask for it");
+  assert.ok(script.includes("اپنی شوٹ کی تصدیق کریں"));
 });
