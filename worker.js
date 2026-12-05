@@ -1,4 +1,4 @@
-// Kallos One — remote signing Worker (build 71).
+// Kallos One — remote signing Worker (build 71; Tap to confirm links in build 78).
 //
 // One Cloudflare Worker (module syntax) serves every studio signing address
 // (e.g. sign.ahmadjunaid.com, sign.tasveerkash.com) as Custom Domains.
@@ -22,6 +22,13 @@
 //                                      a signed one is kept → 409)
 //   POST   /api/requests/<rid>/open    page → check code, get the locked document
 //   POST   /api/requests/<rid>/sign    page → store the locked signature box
+//
+// Build 78 — "Tap to confirm" links for shoots (details only in the #fragment):
+//   GET    /c/<cid>                    the confirm page
+//   POST   /api/confirms               app → create            (HMAC)
+//   GET    /api/confirms/<cid>         app → the answer        (HMAC)
+//   DELETE /api/confirms/<cid>         app → remove            (HMAC)
+//   POST   /api/confirms/<cid>/answer  page → Yes / another time / can't make it
 //
 // The server never sees the document key (it lives only in the link's #fragment),
 // never sees the 6-digit code (only SHA-256(rid:code)), and can't read the
@@ -1115,6 +1122,247 @@ function servePage() {
 }
 
 // ---------------------------------------------------------------------------
+// Build 78: "Tap to confirm" links for shoots
+// ---------------------------------------------------------------------------
+// The app makes a record (HMAC) with only an id and an expiry. The shoot's details (studio,
+// greeting, day and time, place, what) travel in the link's #fragment, which browsers never
+// send to a server: the page shows them, the Worker never sees them. The person taps one of
+// three answers; the app fetches the answer (HMAC) and marks the shoot. They can change their
+// answer until the link expires (at most 10 times).
+//
+//   POST   /api/confirms               app → create {cid, expiresAt}     (HMAC)
+//   GET    /api/confirms/<cid>         app → {status, answeredAt, note}  (HMAC)
+//   DELETE /api/confirms/<cid>         app → remove                      (HMAC)
+//   GET    /c/<cid>                    the confirm page
+//   POST   /api/confirms/<cid>/answer  page → {answer, note}
+const CONFIRM_MAX_LIFETIME_S = 62 * 24 * 3600;   // a shoot up to two months away
+const CONFIRM_MAX_ANSWERS = 10;
+const CONFIRM_ANSWERS = ["confirmed", "cantMake", "newTime"];
+const MAX_NOTE_CHARS = 300;
+const confirmKey = (cid) => `c:${cid}`;
+
+async function getConfirm(env, cid, host) {
+  const rec = await env.SIGNING.get(confirmKey(cid), { type: "json" });
+  if (rec && host !== undefined && rec.host && rec.host !== host) return null;
+  return rec;
+}
+async function tryPutConfirm(env, cid, rec) {
+  const ttl = Math.max(60, Math.ceil((rec.expiresAtMs - Date.now()) / 1000));
+  try { await env.SIGNING.put(confirmKey(cid), JSON.stringify(rec), { expirationTtl: ttl }); return true; } catch { return false; }
+}
+
+async function handleConfirmCreate(request, env, path) {
+  const body = await readBody(request, MAX_SMALL_BODY);
+  if (body.tooBig) return err(413, "too_large", "Too large.");
+  const bad = await checkHmac(request, env, path, body.bytes);
+  if (bad) return bad;
+  const o = parseJSON(body.bytes);
+  if (!o) return err(400, "bad_json", "The request isn't valid JSON.");
+  const { cid, expiresAt } = o;
+  if (typeof cid !== "string" || !RID_RE.test(cid)) return err(400, "bad_cid", "cid must be 22 base64url characters.");
+  const expMs = typeof expiresAt === "string" ? Date.parse(expiresAt) : NaN;
+  if (!Number.isFinite(expMs)) return err(400, "bad_expiry", "expiresAt must be an ISO 8601 date.");
+  const lifeS = (expMs - Date.now()) / 1000;
+  if (lifeS < 60) return err(400, "bad_expiry", "expiresAt is in the past.");
+  if (lifeS > CONFIRM_MAX_LIFETIME_S + LIFETIME_SLACK_S) return err(400, "bad_expiry", "expiresAt is more than 62 days away.");
+  if (await getConfirm(env, cid)) return err(409, "exists", "A confirm link with this id already exists.");
+  const rec = {
+    v: 1, host: hostOf(request), status: "waiting", answers: 0, createdAt: new Date().toISOString(),
+    expiresAtMs: Math.min(expMs, Date.now() + CONFIRM_MAX_LIFETIME_S * 1000),
+  };
+  if (!(await tryPutConfirm(env, cid, rec))) return busy();
+  return json(201, { ok: true, cid, status: "waiting" });
+}
+
+async function handleConfirmStatus(request, env, path, cid) {
+  const bad = await checkHmac(request, env, path, new Uint8Array(0));
+  if (bad) return bad;
+  const rec = await getConfirm(env, cid, hostOf(request));
+  if (!rec) return err(404, "not_found", "No such confirm link.");
+  const out = { status: rec.status };
+  if (rec.answeredAt) out.answeredAt = rec.answeredAt;
+  if (rec.note) out.note = rec.note;
+  return json(200, out);
+}
+
+async function handleConfirmDelete(request, env, path, cid) {
+  const bad = await checkHmac(request, env, path, new Uint8Array(0));
+  if (bad) return bad;
+  const rec = await getConfirm(env, cid, hostOf(request));
+  if (!rec) return err(404, "not_found", "No such confirm link.");
+  await env.SIGNING.delete(confirmKey(cid));
+  return json(200, { ok: true });
+}
+
+async function handleConfirmAnswer(request, env, cid) {
+  if (await rateLimited(request, "confirm")) return err(429, "too_many", "Too many tries. Please wait a minute.");
+  const body = await readBody(request, MAX_SMALL_BODY);
+  if (body.tooBig) return err(413, "too_large", "Too large.");
+  const o = parseJSON(body.bytes);
+  if (!o || !CONFIRM_ANSWERS.includes(o.answer)) return err(400, "bad_answer", "Choose an answer.");
+  const rec = await getConfirm(env, cid, hostOf(request));
+  if (!rec || Date.now() >= rec.expiresAtMs) return err(410, "expired", "This link has expired.");
+  if ((rec.answers || 0) >= CONFIRM_MAX_ANSWERS) return err(409, "too_many_changes", "This answer can't be changed again.");
+  let note = typeof o.note === "string" ? o.note.replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, "").trim() : "";
+  if (note.length > MAX_NOTE_CHARS) note = note.slice(0, MAX_NOTE_CHARS);
+  rec.status = o.answer;
+  rec.answeredAt = new Date().toISOString();
+  rec.answers = (rec.answers || 0) + 1;
+  if (note) rec.note = note; else delete rec.note;
+  if (!(await tryPutConfirm(env, cid, rec))) return busy();
+  return json(200, { ok: true, status: rec.status });
+}
+
+// Runs in the browser. The details come from the #fragment; everything goes through textContent.
+function confirmMain() {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const cid = (location.pathname.match(/^\/c\/([A-Za-z0-9_-]{22})\/?$/) || [])[1];
+  let d = null;
+  try {
+    let s = location.hash.slice(1).replace(/-/g, "+").replace(/_/g, "/");
+    while (s.length % 4) s += "=";
+    const bin = atob(s);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    d = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch { d = null; }
+  const str = (v, max) => (typeof v === "string" ? v.slice(0, max) : "");
+  if (!cid || !d || typeof d !== "object") { $("bad").hidden = false; return; }
+  const studio = str(d.s, 120), who = str(d.w, 80), when = str(d.t, 160), place = str(d.p, 200), what = str(d.k, 120), by = str(d.b, 120);
+  $("studio").textContent = studio;
+  $("hello").textContent = who ? `Hi ${who},` : "Hi,";
+  $("when").textContent = when;
+  if (place) { $("place").textContent = place; $("place-row").hidden = false; }
+  if (what) { $("what").textContent = what; $("what-row").hidden = false; }
+  $("sign").textContent = by || studio;
+  $("main").hidden = false;
+  document.title = studio ? `${studio} · Confirm your shoot` : "Confirm your shoot";
+
+  const busy = (on) => { for (const b of document.querySelectorAll("button.answer")) b.disabled = on; };
+  const show = (answer) => {
+    const msg = {
+      confirmed: ["See you then!", `Thanks for confirming. ${by || studio || "Your photographer"} has been told.`],
+      cantMake: ["Thanks for letting us know", `${by || studio || "Your photographer"} has been told you can't make it.`],
+      newTime: ["Thanks, we'll find another time", `${by || studio || "Your photographer"} has been told and will be in touch.`],
+    }[answer];
+    $("done-title").textContent = msg[0];
+    $("done-body").textContent = msg[1];
+    $("ask").hidden = true;
+    $("done").hidden = false;
+  };
+  async function send(answer) {
+    $("err").hidden = true;
+    busy(true);
+    try {
+      const r = await fetch(`/api/confirms/${cid}/answer`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ answer, note: $("note").value || "" }),
+      });
+      if (r.ok) { show(answer); return; }
+      const e = await r.json().catch(() => ({}));
+      $("err").textContent = r.status === 410 ? "This link has expired. Please message your photographer instead."
+        : r.status === 409 ? "This answer can't be changed again. Please message your photographer instead."
+        : r.status === 429 ? "Please wait a moment and try again."
+        : (e && e.message) || "Something went wrong. Please try again.";
+      $("err").hidden = false;
+    } catch {
+      $("err").textContent = "We couldn't reach the server. Check your connection and try again.";
+      $("err").hidden = false;
+    } finally { busy(false); }
+  }
+  $("yes").addEventListener("click", () => send("confirmed"));
+  $("cant").addEventListener("click", () => send("cantMake"));
+  $("other").addEventListener("click", () => send("newTime"));
+  $("change").addEventListener("click", () => { $("done").hidden = true; $("ask").hidden = false; });
+}
+
+const CONFIRM_CSS = `
+:root{--bg:#F4EFE6;--paper:#FBF8F2;--ink:#1E1A16;--muted:#6B6157;--line:#E2D8C8;--gold:#A8792E;--gold-ink:#7E5A1F;--bad:#9A2B1E;--ok:#2F6B3A;
+--serif:ui-serif,"New York","Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;
+--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;color-scheme:light}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.55 var(--sans)}
+[hidden]{display:none!important}
+.wrap{max-width:480px;margin:0 auto;padding:28px 16px 48px;min-height:92vh;display:flex;align-items:center}
+.card{width:100%;background:var(--paper);border:1px solid var(--line);border-radius:16px;padding:28px 22px;box-shadow:0 8px 28px rgba(30,26,22,.07)}
+.studio{font:600 15px var(--sans);letter-spacing:.08em;text-transform:uppercase;color:var(--gold-ink);text-align:center}
+.mark{width:44px;height:2px;background:var(--gold);margin:12px auto 18px;border:0}
+h1{font:600 26px/1.2 var(--serif);margin:0 0 6px}
+.row{display:flex;gap:12px;align-items:flex-start;padding:12px 0;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:0}
+.ico{flex:none;width:26px;text-align:center;color:var(--gold);font-size:18px;line-height:1.5}
+.big{font:600 20px/1.35 var(--serif)}
+.btn{appearance:none;border:0;border-radius:12px;font:600 18px/1.2 var(--sans);padding:15px 18px;min-height:54px;width:100%;cursor:pointer;margin-top:10px}
+.yes{background:var(--ink);color:#FBF8F2}
+.alt{background:transparent;color:var(--ink);border:1.5px solid var(--line)}
+.btn:disabled{opacity:.5;cursor:default}
+textarea{width:100%;font:17px/1.4 var(--sans);padding:12px;border:1.5px solid var(--line);border-radius:12px;background:#fff;color:var(--ink);margin-top:16px;resize:vertical;min-height:52px}
+textarea:focus{outline:none;border-color:var(--gold);box-shadow:0 0 0 3px rgba(168,121,46,.22)}
+.err{color:var(--bad);background:#F6E3DE;border-radius:10px;padding:10px 12px;margin-top:12px;font-size:16px}
+.seal{width:64px;height:64px;border-radius:50%;margin:0 auto 12px;border:2px solid var(--gold);display:flex;align-items:center;justify-content:center;color:var(--gold);font:600 30px var(--serif)}
+.center{text-align:center}
+.muted{color:var(--muted)}
+.link{appearance:none;background:none;border:0;color:var(--gold-ink);font:600 16px var(--sans);text-decoration:underline;cursor:pointer;margin-top:14px}
+.sign{margin-top:18px;color:var(--muted);font-size:16px}
+`;
+
+function confirmHTML(nonce) {
+  return `<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<title>Confirm your shoot</title>
+<style>${CONFIRM_CSS}</style>
+</head>
+<body>
+<div class="wrap"><div class="card">
+  <div id="bad" class="center" hidden><h1>Link incomplete</h1><p class="muted">Please open the full link you were sent, or reply to your photographer's message instead.</p></div>
+  <div id="main" hidden>
+    <div class="studio" id="studio"></div>
+    <hr class="mark">
+    <div id="ask">
+      <h1 id="hello"></h1>
+      <p class="muted" style="margin:0 0 10px">Here are the details for our shoot:</p>
+      <div class="row"><div class="ico">&#9719;</div><div class="big" id="when"></div></div>
+      <div class="row" id="place-row" hidden><div class="ico">&#9906;</div><div id="place"></div></div>
+      <div class="row" id="what-row" hidden><div class="ico">&#9673;</div><div id="what"></div></div>
+      <button class="btn yes answer" id="yes" type="button">Yes, I'll be there</button>
+      <button class="btn alt answer" id="other" type="button">Can we change the time?</button>
+      <button class="btn alt answer" id="cant" type="button">I can't make it</button>
+      <textarea id="note" maxlength="300" placeholder="Add a note (optional)" aria-label="Add a note (optional)"></textarea>
+      <div class="err" id="err" hidden></div>
+      <div class="sign" id="sign"></div>
+    </div>
+    <div id="done" class="center" hidden>
+      <div class="seal">&#10003;</div>
+      <h1 id="done-title"></h1>
+      <p class="muted" id="done-body"></p>
+      <p class="muted" style="font-size:15px">You can close this page now.</p>
+      <button class="link" id="change" type="button">Change my answer</button>
+    </div>
+  </div>
+</div></div>
+<script nonce="${nonce}">(${confirmMain.toString()})();</script>
+</body>
+</html>`;
+}
+
+function serveConfirmPage() {
+  const nonce = b64uEncode(crypto.getRandomValues(new Uint8Array(18)));
+  const csp = [
+    "default-src 'none'", `script-src 'nonce-${nonce}'`, "style-src 'unsafe-inline'",
+    "connect-src 'self'", "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'",
+  ].join("; ");
+  return new Response(confirmHTML(nonce), {
+    status: 200,
+    headers: { ...BASE_HEADERS, "Content-Security-Policy": csp, "Content-Type": "text/html; charset=utf-8" },
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
 async function route(request, env) {
@@ -1135,7 +1383,8 @@ async function route(request, env) {
     if (method !== "GET" && method !== "HEAD") return err(405, "method", "Method not allowed.");
     // No auth. "ready" tells the app both the storage and the Connection Key are in place.
     const ready = !!env.SIGNING && typeof env.SIGN_KEY === "string" && env.SIGN_KEY.trim().length >= 16;
-    return json(200, { ok: true, v: 1, ready });
+    // Build 78: "confirms" tells the app this copy has Tap to confirm links.
+    return json(200, { ok: true, v: 1, ready, confirms: true });
   }
 
   if (!env.SIGNING) return err(500, "not_set_up", "This signing address isn't set up yet (the SIGNING storage isn't connected).");
@@ -1144,6 +1393,22 @@ async function route(request, env) {
   if ((m = /^\/s\/([A-Za-z0-9_-]{22})\/?$/.exec(path))) {
     if (method !== "GET" && method !== "HEAD") return err(405, "method", "Method not allowed.");
     return servePage();
+  }
+  if ((m = /^\/c\/([A-Za-z0-9_-]{22})\/?$/.exec(path))) {
+    if (method !== "GET" && method !== "HEAD") return err(405, "method", "Method not allowed.");
+    return serveConfirmPage();
+  }
+  if (path === "/api/confirms") {
+    if (method !== "POST") return err(405, "method", "Method not allowed.");
+    return handleConfirmCreate(request, env, path);
+  }
+  if ((m = /^\/api\/confirms\/([^/]+)(\/answer)?$/.exec(path))) {
+    const cid = m[1], sub = m[2] || "";
+    if (!RID_RE.test(cid)) return err(404, "not_found", "No such confirm link.");
+    if (sub === "/answer") return method === "POST" ? handleConfirmAnswer(request, env, cid) : err(405, "method", "Method not allowed.");
+    if (method === "GET") return handleConfirmStatus(request, env, path, cid);
+    if (method === "DELETE") return handleConfirmDelete(request, env, path, cid);
+    return err(405, "method", "Method not allowed.");
   }
   if (path === "/api/requests") {
     if (method !== "POST") return err(405, "method", "Method not allowed.");

@@ -132,7 +132,7 @@ const wrongCode = (code) => String((Number(code) + 1) % 1e6).padStart(6, "0");
 test("health needs no auth and says ready", async () => {
   const r = await call(makeEnv(), "GET", "/api/health");
   assert.equal(r.status, 200);
-  assert.deepEqual(r.data, { ok: true, v: 1, ready: true });
+  assert.deepEqual(r.data, { ok: true, v: 1, ready: true, confirms: true });
   const r2 = await call({ SIGNING: new MemoryKV() }, "GET", "/api/health");
   assert.equal(r2.data.ready, false);
 });
@@ -602,4 +602,60 @@ test("two copies (two brands) don't accept each other's key", async () => {
   const rid = randRid();
   assert.equal((await appCall(a, "GET", `/api/requests/${rid}`)).status, 404);
   assert.equal((await appCall(b, "GET", `/api/requests/${rid}`)).status, 401);
+});
+
+// ===================================================================== build 78: confirm links
+
+test("confirm link: create, page, answer, change, status, delete", async () => {
+  const env = makeEnv();
+  const cid = randRid();
+  const expiresAt = new Date(Date.now() + 10 * 86400 * 1000).toISOString();
+  assert.equal((await appCall(env, "POST", "/api/confirms", { cid, expiresAt })).status, 201);
+  assert.equal((await appCall(env, "POST", "/api/confirms", { cid, expiresAt })).status, 409);
+  let st = await appCall(env, "GET", `/api/confirms/${cid}`);
+  assert.equal(st.status, 200);
+  assert.equal(st.data.status, "waiting");
+  const pg = await call(env, "GET", `/c/${cid}`);
+  assert.equal(pg.status, 200);
+  assert.match(pg.headers.get("Content-Security-Policy"), /script-src 'nonce-/);
+  assert.ok(!/https?:\/\/(?!www\.w3)/.test(pg.data.replace(/xmlns="[^"]*"/g, "")), "no external URLs");
+  // the page script parses
+  const script = /<script nonce="[^"]+">([\s\S]*)<\/script>/.exec(pg.data)[1];
+  new Function(script);
+  assert.equal((await call(env, "POST", `/api/confirms/${cid}/answer`, { body: { answer: "maybe" } })).status, 400);
+  assert.equal((await call(env, "POST", `/api/confirms/${cid}/answer`, { body: { answer: "confirmed", note: "See you!" } })).status, 200);
+  st = await appCall(env, "GET", `/api/confirms/${cid}`);
+  assert.equal(st.data.status, "confirmed");
+  assert.equal(st.data.note, "See you!");
+  assert.ok(st.data.answeredAt);
+  assert.equal((await call(env, "POST", `/api/confirms/${cid}/answer`, { body: { answer: "newTime" } })).status, 200);
+  st = await appCall(env, "GET", `/api/confirms/${cid}`);
+  assert.equal(st.data.status, "newTime");
+  assert.equal(st.data.note, undefined);
+  // no key → refused
+  assert.equal((await call(env, "GET", `/api/confirms/${cid}`)).status, 401);
+  // another address → not found
+  assert.equal((await appCall(env, "GET", `/api/confirms/${cid}`, undefined, { host: "sign.other.example" })).status, 404);
+  assert.equal((await appCall(env, "DELETE", `/api/confirms/${cid}`)).status, 200);
+  assert.equal((await appCall(env, "GET", `/api/confirms/${cid}`)).status, 404);
+  assert.equal((await call(env, "POST", `/api/confirms/${cid}/answer`, { body: { answer: "confirmed" } })).status, 410);
+});
+
+test("confirm link: expiry limits, answer cap, expired link", async () => {
+  const env = makeEnv();
+  const far = new Date(Date.now() + 90 * 86400 * 1000).toISOString();
+  assert.equal((await appCall(env, "POST", "/api/confirms", { cid: randRid(), expiresAt: far })).status, 400);
+  assert.equal((await appCall(env, "POST", "/api/confirms", { cid: "short", expiresAt: far })).status, 400);
+  const cid = randRid();
+  await appCall(env, "POST", "/api/confirms", { cid, expiresAt: new Date(Date.now() + 3600 * 1000).toISOString() });
+  for (let i = 0; i < 10; i++) {
+    page.resetRateLimits();
+    assert.equal((await call(env, "POST", `/api/confirms/${cid}/answer`, { body: { answer: i % 2 ? "confirmed" : "cantMake" } })).status, 200);
+  }
+  page.resetRateLimits();
+  assert.equal((await call(env, "POST", `/api/confirms/${cid}/answer`, { body: { answer: "confirmed" } })).status, 409);
+  clockOffsetMs = 2 * 3600 * 1000;
+  try {
+    assert.equal((await call(env, "POST", `/api/confirms/${cid}/answer`, { body: { answer: "confirmed" } })).status, 410);
+  } finally { clockOffsetMs = 0; }
 });
